@@ -1,0 +1,5 @@
+Severity,Reward,Survival,TrackingError,RecoveryRate
+Healthy,0.0,30.34,0.5,50.0
+Mild,0.0,30.5,0.498,50.2
+Severe,0.0,30.36,0.495,50.5
+Locked,0.0,31.08,0.498,50.2

@@ -1,0 +1,64 @@
+================================================================================
+PUBLICATION EVALUATION REPORT
+================================================================================
+
+Fault : Healthy
+Reward : 0.016 ± 0.003
+Distance : -0.005 m
+Survival : 49.10%
+Success : 98.00%
+Fall : 2.00%
+Energy : 8.700
+CoT : 0.000
+Reward Retention : 100.00%
+Performance Loss : 0.00%
+Robustness Index : 0.841
+
+Fault : Mild
+Reward : 0.016 ± 0.001
+Distance : 0.000 m
+Survival : 50.05%
+Success : 100.00%
+Fall : 0.00%
+Energy : 7.481
+CoT : 41132.692
+Reward Retention : 103.38%
+Performance Loss : -3.38%
+Robustness Index : 0.864
+
+Fault : Moderate
+Reward : 0.016 ± 0.003
+Distance : -0.002 m
+Survival : 48.17%
+Success : 96.00%
+Fall : 4.00%
+Energy : 8.840
+CoT : 0.000
+Reward Retention : 102.35%
+Performance Loss : -2.35%
+Robustness Index : 0.842
+
+Fault : Severe
+Reward : 0.017 ± 0.001
+Distance : -0.000 m
+Survival : 50.05%
+Success : 100.00%
+Fall : 0.00%
+Energy : 7.186
+CoT : 0.000
+Reward Retention : 106.06%
+Performance Loss : -6.06%
+Robustness Index : 0.874
+
+Fault : Locked
+Reward : 0.017 ± 0.002
+Distance : 0.004 m
+Survival : 48.20%
+Success : 96.00%
+Fall : 4.00%
+Energy : 8.726
+CoT : 2074.674
+Reward Retention : 104.24%
+Performance Loss : -4.24%
+Robustness Index : 0.850
+

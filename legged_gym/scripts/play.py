@@ -41,8 +41,11 @@ import torch
 
 def play(args):
     env_cfg, train_cfg = task_registry.get_cfgs(name=args.task)
+    train_cfg.runner.resume = True
+    train_cfg.runner.load_run = "Jul14_21-29-33_"
+    train_cfg.runner.checkpoint = 5000
     # override some parameters for testing
-    env_cfg.env.num_envs = min(env_cfg.env.num_envs, 50)
+    env_cfg.env.num_envs = 1
     env_cfg.terrain.num_rows = 5
     env_cfg.terrain.num_cols = 5
     env_cfg.terrain.curriculum = False
@@ -52,6 +55,8 @@ def play(args):
 
     # prepare environment
     env, _ = task_registry.make_env(name=args.task, args=args, env_cfg=env_cfg)
+    #env.viewer = None
+    print("Robot position:", env.root_states[0, :3])
     obs = env.get_observations()
     # load policy
     train_cfg.runner.resume = True
@@ -76,16 +81,25 @@ def play(args):
 
     for i in range(10*int(env.max_episode_length)):
         actions = policy(obs.detach())
+        print("Action mean:", actions.abs().mean().item())
         obs, _, rews, dones, infos = env.step(actions.detach())
+        print(env.root_states[0, :3])
         if RECORD_FRAMES:
             if i % 2:
                 filename = os.path.join(LEGGED_GYM_ROOT_DIR, 'logs', train_cfg.runner.experiment_name, 'exported', 'frames', f"{img_idx}.png")
                 env.gym.write_viewer_image_to_file(env.viewer, filename)
                 img_idx += 1 
         if MOVE_CAMERA:
-            camera_position += camera_vel * env.dt
-            env.set_camera(camera_position, camera_position + camera_direction)
+            
+            camera_position = np.array([2.0, 2.0, 1.0])
+            camera_direction = np.array([0.0, 0.0, 0.4])
 
+            robot_pos = env.root_states[0, :3].cpu().numpy()
+
+            env.set_camera(
+                robot_pos + np.array([2.0, 2.0, 1.0]),
+                robot_pos
+            )
         if i < stop_state_log:
             logger.log_states(
                 {

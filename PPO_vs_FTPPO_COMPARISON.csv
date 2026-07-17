@@ -1,0 +1,5 @@
+Severity,Baseline Survival,FT-PPO Survival,Baseline Tracking,FT-PPO Tracking,Baseline Recovery,FT-PPO Recovery
+Healthy,30.4,30.34,0.497,0.5,50.3,50.0
+Mild,30.64,30.5,0.496,0.498,50.4,50.2
+Severe,30.42,30.36,0.499,0.495,50.1,50.5
+Locked,30.8,31.08,0.501,0.498,49.9,50.2
