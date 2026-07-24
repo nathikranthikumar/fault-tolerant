@@ -15,11 +15,12 @@ RSL-RL PPO
 
 =============================================================
 """
-
+import argparse
 
 import os
 
 import random
+from config import OUTPUT_DIR
 
 from config import RANDOM_SEED
 
@@ -35,19 +36,48 @@ from isaacgym import gymtorch
 
 import torch 
 import numpy as np
+import pandas as pd
+
+from pathlib import Path
 
 # ============================================================
 # Reproducibility
 # ============================================================
+parser = argparse.ArgumentParser()
 
-SEED = 42
+parser.add_argument(
+    "--seed",
+    type=int,
+    default=42,
+    help="Random seed"
+)
 
-random.seed(RANDOM_SEED)
-np.random.seed(RANDOM_SEED)
-torch.manual_seed(RANDOM_SEED)
+args_cmd = parser.parse_args()
+
+SEED = args_cmd.seed
+
+random.seed(SEED)
+np.random.seed(SEED)
+torch.manual_seed(SEED)
 
 if torch.cuda.is_available():
-    torch.cuda.manual_seed_all(RANDOM_SEED)
+    torch.cuda.manual_seed_all(SEED)
+
+print(f"\nRunning evaluation with seed {SEED}\n")
+
+#output_file = os.path.join(str
+ #   (OUTPUT_DIR),
+  #  f"evaluation_seed_{SEED}.csv"
+#)
+
+#SEED = 42
+
+#random.seed(RANDOM_SEED)
+#np.random.seed(RANDOM_SEED)
+#torch.manual_seed(RANDOM_SEED)
+
+#if torch.cuda.is_available():
+ #   torch.cuda.manual_seed_all(RANDOM_SEED)
 
 from legged_gym.envs import *
 from legged_gym.utils import task_registry
@@ -403,34 +433,134 @@ def evaluate_fault(
 # ============================================================
 
 
-if __name__=="__main__":
+#if __name__=="__main__":
 
 
-    env,train_cfg=create_environment()
+ #   env,train_cfg=create_environment()
 
 
-    policy=load_policy(
+  #  policy=load_policy(
 
-        env,
+   #     env,
 
-        train_cfg
+    #    train_cfg
 
-    )
+    #)
 
 
-    result=evaluate_fault(
+    #result=evaluate_fault(
 
-        env,
+     #   env,
 
-        policy,
+      #  policy,
 
-        "Stuck",
+       # "Stuck",
 
-        "stuck",
+        #"stuck",
 
-        1.0,
+        #1.0,
 
-        [0,1,2]
+       # [0,1,2]
 
-    )
+    #)
+# ============================================================
+# Main
+# ============================================================
+def main():
+
+    env, train_cfg = create_environment()
+
+    policy = load_policy(env, train_cfg)
+
+    fault_cases = [
+
+        ("Healthy", "healthy", 1.0, [0, 1, 2]),
+
+        ("Weak60", "weak", 0.6, [0, 1, 2]),
+
+        ("Weak30", "weak", 0.3, [0, 1, 2]),
+
+        ("Dead", "dead", 0.0, [0, 1, 2]),
+
+        ("Stuck", "stuck", 1.0, [0, 1, 2]),
+
+        ("Noisy", "noisy", 1.0, [0, 1, 2])
+
+    ]
+
+    results = []
+
+    for fault_name, fault_type, severity, joints in fault_cases:
+
+        result = evaluate_fault(
+            env,
+            policy,
+            fault_name,
+            fault_type,
+            severity,
+            joints
+        )
+
+        results.append(result)
+    
+    # ---------------------------------------------------------
+    # Save results for this seed
+    # ---------------------------------------------------------
+
+    df = pd.DataFrame(results)
+
+    df = df.rename(columns={
+        "fault": "Fault",
+        "reward_mean": "Mean Reward",
+        "reward_std": "Reward Std",
+        "steps_mean": "Mean Steps",
+        "falls": "Falls",
+        "fall_rate": "Fall Rate (%)"
+    })
+
+    # Convert fraction to percentage
+    df["Fall Rate (%)"] *= 100
+
+    # Add severity column from config
+    severity_map = {
+        "Healthy": 1.0,
+        "Weak60": 0.6,
+        "Weak30": 0.3,
+        "Dead": 0.0,
+        "Stuck": 1.0,
+        "Noisy": 1.0
+    }
+
+    df["Severity"] = df["Fault"].map(severity_map)
+
+    # Arrange columns
+    df = df[
+        [
+            "Fault",
+            "Severity",
+            "Mean Reward",
+            "Reward Std",
+            "Mean Steps",
+            "Falls",
+            "Fall Rate (%)"
+        ]
+    ]
+
+    # Save this seed
+    seed_file = OUTPUT_DIR / f"evaluation_seed_{SEED}.csv"
+    df.to_csv(seed_file, index=False)
+
+    # Also update the latest results file
+    latest_file = OUTPUT_DIR / "evaluation_results.csv"
+    df.to_csv(latest_file, index=False)
+
+    print(f"\nSaved: {seed_file}")
+    print(f"Saved: {latest_file}") 
+
+    return results
+    
+if __name__ == "__main__":
+
+    main()    
+    
 

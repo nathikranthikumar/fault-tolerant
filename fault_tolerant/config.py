@@ -39,8 +39,11 @@ MAX_STEPS = 1000
 
 RANDOM_SEED = 42
 
+# Five-fold evaluation seeds
+SEEDS = [42, 43, 44, 45, 46]
+
 # ============================================================
-# Output directory
+# Project paths
 # ============================================================
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -61,7 +64,13 @@ MODEL_PATH = os.path.join(
 )
 
 # ============================================================
-# Fault Scenarios
+# Robot joints
+# ============================================================
+
+FAULT_JOINTS = [0, 1, 2]
+
+# ============================================================
+# Fault scenarios
 # ============================================================
 
 FAULT_SCENARIOS = [
@@ -69,75 +78,84 @@ FAULT_SCENARIOS = [
     {
         "name": "Healthy",
         "fault_type": "healthy",
-        "severity": 1.0
+        "severity": 1.0,
+        "joints": FAULT_JOINTS
     },
 
     {
-        "name": "Weak_60",
+        "name": "Weak60",
         "fault_type": "weak",
-        "severity": 0.60
+        "severity": 0.6,
+        "joints": FAULT_JOINTS
     },
 
     {
-        "name": "Weak_30",
+        "name": "Weak30",
         "fault_type": "weak",
-        "severity": 0.30
+        "severity": 0.3,
+        "joints": FAULT_JOINTS
     },
 
     {
         "name": "Dead",
         "fault_type": "dead",
-        "severity": 0.0
+        "severity": 0.0,
+        "joints": FAULT_JOINTS
     },
 
     {
         "name": "Stuck",
         "fault_type": "stuck",
-        "severity": 1.0
+        "severity": 1.0,
+        "joints": FAULT_JOINTS
     },
 
     {
         "name": "Noisy",
         "fault_type": "noisy",
-        "severity": 0.20
+        "severity": 1.0,
+        "joints": FAULT_JOINTS
     }
 
 ]
 
 # ============================================================
-# Robot joints
-# ============================================================
-
-FAULT_JOINTS = [0, 1, 2]
-
-# ============================================================
 # CSV Files
 # ============================================================
 
+# Single run (one seed)
+EVALUATION_CSV = OUTPUT_DIR / "evaluation_results.csv"
+
+# Episode-wise raw data
 RAW_RESULTS_CSV = OUTPUT_DIR / "raw_episode_results.csv"
 
+# Summary for one seed
 SUMMARY_CSV = OUTPUT_DIR / "summary_statistics.csv"
 
+# Final aggregated statistics (5 seeds)
+AGGREGATED_CSV = OUTPUT_DIR / "aggregated_results.csv"
+
+# Paper tables
 PERFORMANCE_CSV = OUTPUT_DIR / "performance_table.csv"
 
-LATEX_TABLE = OUTPUT_DIR / "performance_table.tex"
+LATEX_TABLE = OUTPUT_DIR / "comparison_table.tex"
 
 # ============================================================
 # Figures
 # ============================================================
 
-REWARD_PLOT = OUTPUT_DIR / "reward_comparison.png"
+REWARD_PLOT = OUTPUT_DIR / "reward_bar.png"
 
-BOXPLOT = OUTPUT_DIR / "reward_boxplot.png"
+STEP_PLOT = OUTPUT_DIR / "steps_bar.png"
 
-FALL_PLOT = OUTPUT_DIR / "fall_rate.png"
+FALL_PLOT = OUTPUT_DIR / "fall_rate_bar.png"
 
-SURVIVAL_PLOT = OUTPUT_DIR / "survival_rate.png"
+RETENTION_PLOT = OUTPUT_DIR / "reward_retention_bar.png"
 
-EPISODE_PLOT = OUTPUT_DIR / "episode_length.png"
+ROBUSTNESS_PLOT = OUTPUT_DIR / "robustness_score_bar.png"
 
 # ============================================================
-# Log file
+# Logging
 # ============================================================
 
 LOG_FILE = OUTPUT_DIR / "evaluation.log"

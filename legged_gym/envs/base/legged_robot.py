@@ -82,11 +82,17 @@ class LeggedRobot(BaseTask):
         # Fault Injector
         # -------------------------------------------------
 
-        self.fault_injector = ActuatorFaultInjector(
-            self.num_envs,
-            self.device
-        )
-
+        #self.fault_injector = ActuatorFaultInjector(
+         #   self.num_envs,
+          #  self.device
+        #)
+        if getattr(self, "fault_enabled", True):
+            self.fault_injector = ActuatorFaultInjector(
+                self.num_envs,
+                self.device
+            )
+        else:
+            self.fault_injector = None
         # Fault information for every environment
         self.fault_type = ["healthy"] * self.num_envs
 
@@ -143,23 +149,38 @@ class LeggedRobot(BaseTask):
 
                 self.fault_severity[env_id] = self.force_fault_severity
 
-
-            # ==========================================
-            # Training mode
-            # ==========================================
             else:
 
-                fault_type = self.fault_injector.sample_fault()
+                # ----------------------------------------
+                # Baseline training (faults disabled)
+                # ----------------------------------------
+                if self.fault_injector is None:
 
-                self.fault_type[env_id] = fault_type
+                    self.fault_type[env_id] = "healthy"
 
-                self.fault_joints[env_id] = torch.tensor(
-                    [0, 1, 2],
-                    dtype=torch.long,
-                    device=self.device
-                )
+                    self.fault_joints[env_id] = torch.tensor(
+                        [-1, -1, -1],
+                        dtype=torch.long,
+                        device=self.device
+                    )
 
-                self.fault_severity[env_id] = 1.0
+                    self.fault_severity[env_id] = 1.0
+                # ==========================================
+                # Fault-tolerant Training mode
+                # ==========================================
+                else:
+
+                    fault_type = self.fault_injector.sample_fault()
+
+                    self.fault_type[env_id] = fault_type
+
+                    self.fault_joints[env_id] = torch.tensor(
+                        [0, 1, 2],
+                        dtype=torch.long,
+                        device=self.device
+                    )
+
+                    self.fault_severity[env_id] = 1.0
     
     def step(self, actions):
         """ Apply actions, simulate, call self.post_physics_step()
@@ -182,14 +203,15 @@ class LeggedRobot(BaseTask):
         actions = actions.clone()
 
         for env_id in range(self.num_envs):
-
-            actions[env_id:env_id+1] = self.fault_injector.apply(
-                actions[env_id:env_id+1],
-                self.fault_type[env_id],
-                self.fault_joints[env_id],
-                self.fault_severity[env_id],
-                env_id
-            )
+        
+            if self.fault_injector is not None:
+                actions[env_id:env_id+1] = self.fault_injector.apply(
+                    actions[env_id:env_id+1],
+                    self.fault_type[env_id],
+                    self.fault_joints[env_id],
+                    self.fault_severity[env_id],
+                    env_id
+                )
         #if torch.rand(1).item() < 0.01:   # print occasionally
          #   print("Fault:",
           #       self.fault_type[0],
@@ -289,7 +311,8 @@ class LeggedRobot(BaseTask):
         self._reset_dofs(env_ids)
         self._reset_root_states(env_ids)
         # Reset all joints to healthy
-        self.fault_injector.reset(env_ids)
+        if self.fault_injector is not None:
+            self.fault_injector.reset(env_ids)
 
         # Generate new actuator faults for the environments being reset
         self.generate_actuator_faults(env_ids)
