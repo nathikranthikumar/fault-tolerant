@@ -57,3 +57,35 @@ runs
 # other
 *.egg-info
 __pycache__
+# Research experiment outputs
+*.pt
+*.pth
+*.ckpt
+
+# Video / animation outputs
+*.mp4
+*.avi
+*.mov
+*.wmv
+*.mkv
+
+# Generated images / frames
+frames/
+videos/
+images/
+
+# Temporary experiment/debug files
+*.backup*
+*.bak
+*.tmp
+
+# Archives / installers
+*.zip
+*.tar
+*.tar.gz
+*.tar.bz2
+*.tgz
+
+# Python cache
+__pycache__/
+*.pyc

@@ -122,8 +122,19 @@ class LeggedRobot(BaseTask):
 
         self.force_fault_severity = 1.0
 
-        self.force_fault_joints = [0, 1, 2]
-        
+        self.force_fault_joints = [0,1,2]
+        all_faults = {
+
+            "Healthy": ("healthy", 1.0, [0, 1, 2]),
+
+            "Weak60": ("weak", 0.6, [0, 1, 2]),
+
+            "Weak30": ("weak", 0.3, [0, 1, 2]),
+
+            "Dead": ("dead", 0.0, [0, 1, 2]),
+
+        }
+
     def generate_actuator_faults(self, env_ids):
 
         for env_id in env_ids.tolist():
@@ -132,7 +143,6 @@ class LeggedRobot(BaseTask):
             # Evaluation mode
             # ==========================================
             if self.force_fault:
-            
                 #print(
                  #   "FORCED:",
                   #  self.force_fault_type,
@@ -181,11 +191,11 @@ class LeggedRobot(BaseTask):
                     )
 
                     self.fault_severity[env_id] = 1.0
-    
+
     def step(self, actions):
         """ Apply actions, simulate, call self.post_physics_step()
 
-        Args:
+      Args:
            actions (torch.Tensor): Tensor of shape (num_envs, num_actions_per_env)
         """
         clip_actions = self.cfg.normalization.clip_actions
@@ -199,32 +209,77 @@ class LeggedRobot(BaseTask):
         # STRUCTURED ACTUATOR FAILURE INJECTION
         # =========================================================
 
-
         actions = actions.clone()
 
         for env_id in range(self.num_envs):
-        
-            if self.fault_injector is not None:
-                actions[env_id:env_id+1] = self.fault_injector.apply(
-                    actions[env_id:env_id+1],
+
+            if (
+                self.fault_injector is not None
+                and self.fault_type[env_id] != "healthy"
+            ):
+
+                original_actions = actions[env_id:env_id + 1].clone()
+                faulted_actions = self.fault_injector.apply(
+                    actions[env_id:env_id + 1],
                     self.fault_type[env_id],
                     self.fault_joints[env_id],
                     self.fault_severity[env_id],
                     env_id
                 )
-        #if torch.rand(1).item() < 0.01:   # print occasionally
-         #   print("Fault:",
-          #       self.fault_type[0],
-           #       self.fault_joints[0].tolist(),
-           #       self.fault_severity[0].item())
-        #actions = self.apply_actuator_fault(actions)
-        #actions *= self.fault_mask
-        if not hasattr(self, "_printed_fault"):
-            print("Fault:", self.fault_type[0],
-                  self.fault_joints[0].tolist(),
-                  self.fault_severity[0].item()
+
+                # Replace original actions with faulted actions
+                actions[env_id:env_id + 1] = faulted_actions
+
+                # Debug output only for environment 0
+                if env_id == 0 and self.common_step_counter < 5:
+
+                    print("\n========== FAULT DEBUG ==========")
+
+                    print(
+                        "Fault type:",
+                        self.fault_type[env_id]
+                    )
+
+                    print(
+                        "Fault joints:",
+                        self.fault_joints[env_id].tolist()
+                    )
+
+                    print(
+                        "Severity:",
+                        self.fault_severity[env_id].item()
+                    )
+
+                    print(
+                        "Original:",
+                        original_actions[0].detach().cpu().numpy()
+                    )
+
+                    print(
+                        "Faulted:",
+                        faulted_actions[0].detach().cpu().numpy()
+                    )
+
+                    print(
+                        "Difference:",
+                        (
+                            faulted_actions[0] - original_actions[0]
+                        ).detach().cpu().numpy()
+                    )
+
+                    print("================================\n")
+
+        # Print fault configuration for first few steps only
+        if self.common_step_counter < 3:
+
+            print(
+                "Current Fault:",
+                self.fault_type[0],
+                self.fault_joints[0].tolist(),
+                self.fault_severity[0].item()
+                if torch.is_tensor(self.fault_severity[0])
+                else self.fault_severity[0]
             )
-            self._printed_fault = True
 
         self.actions = torch.clip(
             actions,
@@ -233,12 +288,41 @@ class LeggedRobot(BaseTask):
         )
         # step physics and render each frame
         self.render()
-        for _ in range(self.cfg.control.decimation):
+        for i in range(self.cfg.control.decimation):
+           # print(f"Decimation {i}: compute torques")
             self.torques = self._compute_torques(self.actions).view(self.torques.shape)
-            self.gym.set_dof_actuation_force_tensor(self.sim, gymtorch.unwrap_tensor(self.torques))
+
+            # =========================================================
+            # APPLY PHYSICAL ACTUATOR FAULT TO TORQUES
+            # =========================================================
+
+            for env_id in range(self.num_envs):
+
+                if self.fault_type[env_id] == "dead":
+
+                    joints = self.fault_joints[env_id]
+
+                    self.torques[
+                        env_id,
+                        joints
+                    ] = 0.0
+
+            # =========================================================
+            # SEND TORQUES TO SIMULATOR
+            # =========================================================
+
+            self.gym.set_dof_actuation_force_tensor(
+                self.sim,
+                gymtorch.unwrap_tensor(self.torques)
+            )
+            #print(f"Decimation {i}: set torques")
+            #self.gym.set_dof_actuation_force_tensor(self.sim, gymtorch.unwrap_tensor(self.torques))
+            #print(f"Decimation {i}: before simulate")
             self.gym.simulate(self.sim)
+            #print(f"Decimation {i}: after simulate")
             if self.device == 'cpu':
                 self.gym.fetch_results(self.sim, True)
+            #print(f"Decimation {i}: refresh dof")
             self.gym.refresh_dof_state_tensor(self.sim)
         self.post_physics_step()
 
@@ -561,6 +645,20 @@ class LeggedRobot(BaseTask):
 
         actions_scaled = actions * self.cfg.control.action_scale
 
+        if torch.isnan(actions_scaled).any():
+            print("NaN in actions_scaled")
+            exit()
+
+        if torch.isinf(actions_scaled).any():
+            print("Inf in actions_scaled")
+            exit()
+
+        #print(
+          #  "Action range:",
+        #    actions_scaled.min().item(),
+          #  actions_scaled.max().item()
+       # )
+
         control_type = self.cfg.control.control_type
 
         if control_type == "P":
@@ -600,6 +698,28 @@ class LeggedRobot(BaseTask):
         #torques[:, fault_joint] *=self.fault_severity
         #print("Fault severity:", self.fault_severity)
         #print("Torque:", torques[0, fault_joint])
+
+        torques = torch.clip(
+            torques,
+            -self.torque_limits,
+            self.torque_limits
+        )
+
+        if torch.isnan(torques).any():
+            print("NaN torques")
+            exit()
+
+        if torch.isinf(torques).any():
+            print("Inf torques")
+            exit()
+
+        #print(
+          #  "Torque range:",
+         #   torques.min().item(),
+        #    torques.max().item()
+        #)
+
+        return torques
         return torch.clip(
             torques,
             -self.torque_limits,
