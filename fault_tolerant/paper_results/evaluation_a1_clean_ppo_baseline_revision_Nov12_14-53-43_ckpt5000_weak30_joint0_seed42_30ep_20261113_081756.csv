@@ -1,0 +1,2 @@
+Fault,Leg,Joints,Fault Type,Severity,Reward Mean,Reward Std,Steps Mean,Falls,Fall Rate (%),Episodes,Seed
+Weak30,FL_J0,[0],weak,0.3,4.485322248810068,4.631546415925876,771.9,9,30.0,30,42

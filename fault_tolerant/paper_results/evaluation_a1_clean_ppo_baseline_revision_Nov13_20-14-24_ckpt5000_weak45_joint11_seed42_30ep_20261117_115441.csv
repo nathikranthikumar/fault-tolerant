@@ -1,0 +1,2 @@
+Fault,Leg,Joints,Fault Type,Severity,Reward Mean,Reward Std,Steps Mean,Falls,Fall Rate (%),Episodes,Seed
+Weak45,RR_J11,[11],weak,0.45,11.415276680704846,7.45165285217194,749.1,9,30.0,30,42

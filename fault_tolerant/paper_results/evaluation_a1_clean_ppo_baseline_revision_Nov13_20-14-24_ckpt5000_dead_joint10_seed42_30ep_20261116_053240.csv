@@ -1,0 +1,2 @@
+Fault,Leg,Joints,Fault Type,Severity,Reward Mean,Reward Std,Steps Mean,Falls,Fall Rate (%),Episodes,Seed
+Dead,RR_J10,[10],dead,0.0,0.18956051590697218,0.31115360476001364,49.56666666666667,30,100.0,30,42
