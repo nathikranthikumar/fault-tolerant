@@ -1,72 +1,135 @@
-#!/usr/bin/env python3
-
-"""
-=============================================================
-Reusable Fault-Tolerant Policy Evaluation Engine
-
-Paper:
-Learning Fault-Tolerant Quadrupedal Locomotion under
-Structured Actuator Failure Injection
-
-Framework:
-Isaac Gym
-legged_gym
-RSL-RL PPO
-
-=============================================================
-"""
-import argparse
 
 import os
-
+import sys
+import argparse
 import random
-from config import OUTPUT_DIR
+from datetime import datetime
+from pathlib import Path
 
-from config import RANDOM_SEED
-
-import warnings
-
-warnings.filterwarnings("ignore")
-
-# Isaac Gym must be imported before torch
-
-from isaacgym import gymapi
-from isaacgym import gymtorch
-
-import torch 
 import numpy as np
 import pandas as pd
 
-from pathlib import Path
-import imageio
 
-VIDEO_DIR = OUTPUT_DIR / "videos"
-IMAGE_DIR = OUTPUT_DIR / "images"
+from isaacgym import gymapi
+
+import torch
+
+from legged_gym.envs import *
+from legged_gym.utils import get_args
+from legged_gym.utils import task_registry
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+TASK_NAME = "a1"
+
+EXPERIMENT_NAME = "a1_fault_tolerant_revision"
+RUN_NAME = "Nov11_09-19-17_"
+CHECKPOINT = 5000
+
+HEADLESS = True
+
+NUM_EPISODES = 100
+MAX_STEPS = 1000
+
+DEFAULT_SEED = 42
+
+OUTPUT_DIR = Path(
+    "fault_tolerant/paper_results"
+)
+
+OUTPUT_DIR.mkdir(
+    parents=True,
+    exist_ok=True
+)
+
 FRAME_DIR = OUTPUT_DIR / "frames"
 
-VIDEO_DIR.mkdir(parents=True, exist_ok=True)
-IMAGE_DIR.mkdir(parents=True, exist_ok=True)
-FRAME_DIR.mkdir(parents=True, exist_ok=True)
 
-#VIDEO_DIR.mkdir(exist_ok=True)
-#IMAGE_DIR.mkdir(exist_ok=True)
+# A1 actuator mapping
+LEG_JOINTS = {
+    "FL": [0, 1, 2],
+    "FR": [3, 4, 5],
+    "RL": [6, 7, 8],
+    "RR": [9, 10, 11],
+}
+
+
+# Fault conditions
+# Weak severity = remaining torque effectiveness.
+# Noisy severity = noise standard deviation as a fraction
+# of the actuator's physical torque limit.
+FAULT_CONDITIONS = {
+    "Healthy": ("healthy", 1.0),
+    "Weak60": ("weak", 0.6),
+    "Weak45": ("weak", 0.45),
+    "Weak30": ("weak", 0.3),
+    "Dead": ("dead", 0.0),
+    "Stuck": ("stuck", 1.0),
+    "Noisy": ("noisy", 0.05),
+}
+
 
 # ============================================================
-# Reproducibility
+# ARGUMENTS
 # ============================================================
-import sys
 
-parser = argparse.ArgumentParser(add_help=False)
+parser = argparse.ArgumentParser(
+    description="Evaluate fault-tolerant A1 PPO policy"
+)
 
-parser.add_argument("--seed", type=int, default=42)
-parser.add_argument("--fault", type=str, default=None)
-parser.add_argument("--record_video", action="store_true",  help="Record evaluation video frames")
-parser.add_argument("--output", type=str, default="videos/output.mp4")
+parser.add_argument(
+    "--fault",
+    type=str,
+    default=None,
+    help="Evaluate one fault condition, e.g. Weak60"
+)
 
-args_cmd, remaining = parser.parse_known_args()
+parser.add_argument(
+    "--leg",
+    type=str,
+    default="ALL",
+    choices=["ALL", "FL", "FR", "RL", "RR"],
+    help="Select the affected leg"
+)
 
-# Leave only the arguments that Isaac Gym understands
-sys.argv = [sys.argv[0]] + remaining
+parser.add_argument(
+    "--joint",
+    type=int,
+    default=None,
+    choices=range(12),
+    help="Evaluate one A1 actuator (0-11), instead of a complete leg"
+)
+
+parser.add_argument(
+    "--seed",
+    type=int,
+    default=DEFAULT_SEED
+)
+
+parser.add_argument(
+    "--episodes",
+    type=int,
+    default=NUM_EPISODES
+)
+
+parser.add_argument(
+    "--run-name",
+    type=str,
+    default=None,
+    help="Training run directory to load; defaults to the configured RUN_NAME"
+)
+
+args_cmd = parser.parse_args()
+
+if args_cmd.run_name:
+    RUN_NAME = args_cmd.run_name
+
+
+# ============================================================
+# REPRODUCIBILITY
+# ============================================================
 
 SEED = args_cmd.seed
 
@@ -77,577 +140,428 @@ torch.manual_seed(SEED)
 if torch.cuda.is_available():
     torch.cuda.manual_seed_all(SEED)
 
-print(f"\nRunning evaluation with seed {SEED}\n")
-
-#output_file = os.path.join(str
- #   (OUTPUT_DIR),
-  #  f"evaluation_seed_{SEED}.csv"
-#)
-
-#SEED = 42
-
-#random.seed(RANDOM_SEED)
-#np.random.seed(RANDOM_SEED)
-#torch.manual_seed(RANDOM_SEED)
-
-#if torch.cuda.is_available():
- #   torch.cuda.manual_seed_all(RANDOM_SEED)
-
-from legged_gym.envs import *
-from legged_gym.utils import task_registry
-from legged_gym.utils import get_args
-
-torch.set_grad_enabled(False)
 
 # ============================================================
-# Configuration
+# ISAAC GYM ARGUMENTS
 # ============================================================
 
-TASK_NAME = "a1"
+def create_isaac_args():
 
-RUN_NAME = "Jul16_05-22-47_"
+    # The evaluator has its own argparse options.
+    # Hide those options from Isaac Gym's separate parser.
+    original_argv = sys.argv[:]
 
-CHECKPOINT = 300
-
-HEADLESS = False
-
-NUM_EPISODES = 100
-
-MAX_STEPS = 1000
-
-MODEL_PATH = os.path.join(
-
-    "/home/kranthi/legged_gym/logs/a1",
-
-    RUN_NAME,
-
-    f"model_{CHECKPOINT}.pt"
-
-)
-
-# ============================================================
-# Create Environment
-# ============================================================
-
-def create_environment():
-
-    print("\nCreating environment...")
-
-    args = get_args()
+    try:
+        sys.argv = [original_argv[0]]
+        args = get_args()
+    finally:
+        sys.argv = original_argv
 
     args.task = TASK_NAME
+    args.headless = HEADLESS
+    args.seed = SEED
 
-    args.headless = False
+    return args
 
-    env_cfg, train_cfg = (
-        task_registry.get_cfgs(
-            name=TASK_NAME
-        )
+
+# ============================================================
+# CREATE ENVIRONMENT
+# ============================================================
+
+def create_environment(args):
+
+    env_cfg, train_cfg = task_registry.get_cfgs(
+        name=TASK_NAME
     )
 
-    # deterministic evaluation
+    # Explicitly apply the requested evaluation seed.
+    env_cfg.seed = SEED
+    train_cfg.seed = SEED
+    args.seed = SEED
 
     env_cfg.env.num_envs = 1
 
-    env_cfg.noise.add_noise=False
+    print("\nEvaluation configuration:")
+    print("Environment seed:", env_cfg.seed)
+    print("Training configuration seed:", train_cfg.seed)
+    print("Evaluation environments:", env_cfg.env.num_envs)
 
-    env_cfg.domain_rand.randomize_friction=False
-
-    env_cfg.domain_rand.push_robots=False
-
-    env_cfg.terrain.curriculum=False
-
-    env_cfg.commands.heading_command=False
-
-    env,_ = task_registry.make_env(
-
+    env, _ = task_registry.make_env(
         name=TASK_NAME,
-
         args=args,
-
         env_cfg=env_cfg
-
     )
 
-    print("Environment created.")
+    return env, train_cfg
 
-    return env,train_cfg
 
 # ============================================================
-# Load PPO Policy
+# LOAD POLICY
 # ============================================================
 
-def load_policy(env,train_cfg):
+def load_policy(env, train_cfg, args):
 
-    print("\nLoading PPO policy...")
+    train_cfg.runner.experiment_name = EXPERIMENT_NAME
+    train_cfg.runner.resume = True
+    train_cfg.runner.load_run = RUN_NAME
+    train_cfg.runner.checkpoint = CHECKPOINT
 
-    args=get_args()
-
-    args.task=TASK_NAME
-
-    runner,_ = task_registry.make_alg_runner(
-
+    runner, _ = task_registry.make_alg_runner(
         env=env,
-
         name=TASK_NAME,
-
         args=args,
-
         train_cfg=train_cfg
-
     )
-
-    if not os.path.exists(MODEL_PATH):
-
-        raise FileNotFoundError(
-            MODEL_PATH
-        )
-
-    runner.load(MODEL_PATH)
 
     policy = runner.get_inference_policy(
-
         device=env.device
-
     )
 
-    print("Policy loaded.")
+    print("\nPolicy loaded successfully.")
+    print("Experiment:", EXPERIMENT_NAME)
+    print("Run:", RUN_NAME)
+    print("Training run:", RUN_NAME)
+    print("Checkpoint:", CHECKPOINT)
 
     return policy
 
+
 # ============================================================
-# Evaluate One Fault Condition
+# EVALUATE ONE FAULT CONDITION ON ONE LEG
 # ============================================================
 
 def evaluate_fault(
-
-        env,
-
-        policy,
-
-        fault_name,
-
-        fault_type,
-
-        severity,
-
-        joints,
-
-        episodes=NUM_EPISODES
-
+    env,
+    policy,
+    fault_name,
+    fault_type,
+    severity,
+    joints,
+    leg_name,
+    episodes
 ):
-    # --------------------------------------------------------
-    # Configure evaluation fault
-    # --------------------------------------------------------
 
+    # Configure fixed fault for evaluation.
     env.force_fault = True
     env.force_fault_type = fault_type
     env.force_fault_severity = severity
     env.force_fault_joints = joints
 
-    print("\n" + "=" * 60)
-    print("Fault :", fault_name)
-    print("Type  :", fault_type)
-    print("Severity :", severity)
-    print("Joints :", joints)
-    print("=" * 60)
+    print("\n" + "=" * 65)
+    print("Fault condition :", fault_name)
+    print("Affected leg    :", leg_name)
+    print("Fault type      :", fault_type)
+    print("Severity        :", severity)
+    print("Joint indices   :", joints)
+    print("=" * 65)
 
-    rewards=[]
+    rewards = []
+    lengths = []
 
-    lengths=[]
-
-    falls=0
-
-    frames = []
-    images = []
-    frame_folder = FRAME_DIR / fault_name
-    frame_folder.mkdir(parents=True, exist_ok=True)
-
-    frame_index = 0
+    falls = 0
 
     for ep in range(episodes):
 
-        obs=env.reset()
+        obs = env.reset()
 
-        if isinstance(obs,tuple):
+        if isinstance(obs, tuple):
+            obs = obs[0]
 
-            obs=obs[0]
+        # Verify that the requested fault was actually assigned.
+        actual_type = env.fault_type[0]
+        actual_joints = env.fault_joints[0].tolist()
+        actual_severity = float(env.fault_severity[0].item())
 
-        # Apply fault
+        expected_joints = (
+            [-1, -1, -1]
+            if fault_type == "healthy"
+            else [int(j) for j in joints]
+        )
 
-        #env.fault_type[0]=fault_type
+        # The environment stores exactly three joint slots.
+        # Single-actuator evaluation uses -1 for unused slots.
+        if fault_type != "healthy":
+            expected_joints = expected_joints + [-1] * (
+                3 - len(expected_joints)
+            )
 
-        #env.fault_severity[0]=severity
+        if actual_type != fault_type:
+            raise RuntimeError(
+                f"Fault mismatch: expected {fault_type}, "
+                f"received {actual_type}"
+            )
 
-        #env.fault_joints[0]=torch.tensor(
+        if actual_joints != expected_joints:
+            raise RuntimeError(
+                f"Joint mismatch: expected {expected_joints}, "
+                f"received {actual_joints}"
+            )
 
-         #   joints,
+        if not np.isclose(actual_severity, severity):
+            raise RuntimeError(
+                f"Severity mismatch: expected {severity}, "
+                f"received {actual_severity}"
+            )
 
-          #  dtype=torch.long,
+        if ep == 0:
+            print(
+                "VERIFIED APPLIED FAULT:",
+                actual_type,
+                "| joints:",
+                actual_joints,
+                "| severity:",
+                actual_severity
+            )
 
-           # device=env.device
-
-        #)
-
-        total_reward=0
-
-        step_count=0
+        total_reward = 0.0
+        step_count = 0
+        terminated_by_contact = False
 
         for step in range(MAX_STEPS):
 
-            #print("Policy inference...")
             with torch.no_grad():
+                actions = policy(obs)
 
-                actions=policy(obs)
+            obs, _, reward, dones, _ = env.step(actions)
 
-
-            #print("Calling env.step()...")
-            obs,_,reward,dones,_=env.step(actions)
-           # if args_cmd.record_video:
-
-             #   env.render()
-
-           #     env.gym.step_graphics(env.sim)
-
-            #    env.gym.draw_viewer(
-            #        env.viewer,
-             #       env.sim,
-            #        True
-            #    )
-
-           #     env.gym.sync_frame_time(env.sim)
-          #  from isaacgym import gymapi
-
-       #     robot_pos = env.root_states[0, :3].cpu().numpy()
-
-         #   cam_pos = gymapi.Vec3(
-        #        float(robot_pos[0] + 2.5),
-        #        float(robot_pos[1] + 2.5),
-       #         1.5
-       #     )
-
-            filename = frame_folder / f"{frame_index:06d}.png"
-
-                #env.gym.write_viewer_image_to_file(
-                 #   env.viewer,
-                 #   str(filename)
-                #)
-
-            frame_index += 1
-           # if args_cmd.record_video:
-
-               # filename = IMAGE_DIR / f"{fault_name}_{step:05d}.png"
-
-               # env.gym.write_viewer_image_to_file(
-                #    env.viewer,
-               #     str(filename)
-             #   )
-            #if args_cmd.record_video and len(images)>0:
-
-           #     png_files = sorted(
-            #        IMAGE_DIR.glob(f"{fault_name}_*.png")
-              #  )
-
-            #
-         #       for file in png_files:
-
-           #         images.append(imageio.imread(file))
-#     imageio.mimsave(
-
-         #           VIDEO_DIR / f"{fault_name}.mp4",
-         #           images,
-
-          #          fps=30
-
-          #      )
-
-              #  imageio.imwrite(
-#
-              #      IMAGE_DIR / f"{fault_name}.png",
-
-            #        images[-1]
-
-         #      )
-
-            #else:
-               # print("No frames captured. Video not saved.")
-
-            total_reward += reward.item()
+            if isinstance(reward, torch.Tensor):
+                total_reward += float(reward[0].item())
+            else:
+                total_reward += float(reward[0])
 
             step_count += 1
 
+            if isinstance(dones, torch.Tensor):
+                done = bool(dones[0].item())
+            else:
+                done = bool(dones[0])
 
-
-            if dones.item():
-
-                falls +=1
-
+            if done:
+                terminated_by_contact = True
                 break
 
         rewards.append(total_reward)
-
         lengths.append(step_count)
 
-        print(
+        if terminated_by_contact:
+            falls += 1
 
-        f"Episode {ep+1}/{episodes} "
-
-        f"Reward={total_reward:.2f} "
-
-        f"Steps={step_count}"
-
-        )
-
-    result={
-
-        "fault":fault_name,
-
-        "reward_mean":
-
-        float(np.mean(rewards)),
-
-        "reward_std":
-
-        float(np.std(rewards)),
-
-        "steps_mean":
-
-        float(np.mean(lengths)),
-
-        "falls":
-
-        int(falls),
-
-        "fall_rate":
-
-        float(falls/episodes)
-
-    }
-
-    print("\nSummary")
-
-    print(result)
-    if args_cmd.record_video:
-
-        import subprocess
-        import glob
-
-        pngs = sorted(glob.glob(str(frame_folder / "*.png")))
-
-        if len(pngs) > 0:
-
-            video_path = VIDEO_DIR / f"{fault_name}.mp4"
-
-            subprocess.run([
-                "ffmpeg",
-                "-y",
-                "-framerate", "30",
-                "-i", str(frame_folder / "%06d.png"),
-                "-pix_fmt", "yuv420p",
-                str(video_path)
-            ])
-
-            middle = pngs[len(pngs)//2]
-
-            import shutil
-
-            shutil.copy(
-                middle,
-                IMAGE_DIR / f"{fault_name}.png"
+        if (ep + 1) % 10 == 0:
+            print(
+                f"Episode {ep + 1:3d}/{episodes} | "
+                f"Reward: {total_reward:.3f} | "
+                f"Steps: {step_count} | "
+                f"Contact termination: {terminated_by_contact}"
             )
 
-            print(f"Saved video : {video_path}")
-            print(f"Saved image : {IMAGE_DIR / (fault_name+'.png')}")
+    reward_mean = float(np.mean(rewards))
+    reward_std = float(np.std(rewards, ddof=1)) if episodes > 1 else 0.0
+    steps_mean = float(np.mean(lengths))
 
-        else:
+    fall_rate = falls / episodes
 
-            print("No frames captured.")
+    result = {
+        "Fault": fault_name,
+        "Leg": leg_name,
+        "Joints": str(joints),
+        "Fault Type": fault_type,
+        "Severity": severity,
+        "Reward Mean": reward_mean,
+        "Reward Std": reward_std,
+        "Steps Mean": steps_mean,
+        "Falls": falls,
+        "Fall Rate (%)": fall_rate * 100.0,
+        "Episodes": episodes,
+        "Seed": SEED,
+    }
+
+    print("\nRESULT")
+    print(result)
+
     return result
 
+
 # ============================================================
-# Test
+# MAIN
 # ============================================================
-#if __name__=="__main__":
 
- #   env,train_cfg=create_environment()
-  #  policy=load_policy(
-
-   #     env,
-
-    #    train_cfg
-
-    #)
-
-    #result=evaluate_fault(
-
-     #   env,
-
-      #  policy,
-
-       # "Stuck",
-
-        #"stuck",
-
-        #1.0,
-
-       # [0,1,2]
-
-    #)
-# ============================================================
-# Main
-# ============================================================
 def main():
 
-    env, train_cfg = create_environment()
-    from isaacgym import gymapi
+    print("\n==============================================")
+    print("A1 FAULT-TOLERANT POLICY EVALUATION")
+    print("==============================================")
 
-  #  cam_pos = gymapi.Vec3(3.0, -3.0, 1.6)
-   #     cam_target
-  #  )
+    print("Seed:", SEED)
+    print("Episodes per condition:", args_cmd.episodes)
+    print("Maximum steps:", MAX_STEPS)
+    print("Checkpoint:", CHECKPOINT)
 
-    policy = load_policy(env, train_cfg)
+    isaac_args = create_isaac_args()
 
-    all_faults = {
+    env, train_cfg = create_environment(isaac_args)
 
-        "Healthy": ("healthy",1.0,[0,1,2]),
+    policy = load_policy(
+        env,
+        train_cfg,
+        isaac_args
+    )
 
-        "Weak60": ("weak",0.6,[0,1,2]),
+    # Select fault conditions.
+    if args_cmd.fault is not None:
 
-        "Weak30": ("weak",0.3,[0,1,2]),
+        fault_key = args_cmd.fault.strip().lower()
 
-        "Dead": ("dead",0.0,[0,1,2]),
+        fault_lookup = {
+            name.lower(): name
+            for name in FAULT_CONDITIONS
+        }
 
-        "Stuck": ("stuck",1.0,[0,1,2]),
+        if fault_key not in fault_lookup:
+            raise ValueError(
+                f"Unknown fault '{args_cmd.fault}'. "
+                f"Available: {list(FAULT_CONDITIONS.keys())}"
+            )
 
-        "Noisy": ("noisy",1.0,[0,1,2])
+        selected_faults = [
+            fault_lookup[fault_key]
+        ]
 
-    }
+    else:
+        selected_faults = list(
+            FAULT_CONDITIONS.keys()
+        )
+
+    # Single-actuator evaluation requires one explicit fault condition.
+    if args_cmd.joint is not None:
+        if args_cmd.fault is None:
+            raise ValueError(
+                "--joint requires an explicit --fault, "
+                "for example: --fault Dead --joint 0"
+            )
+
+        if selected_faults == ["Healthy"]:
+            raise ValueError(
+                "A single-joint evaluation cannot use the Healthy condition."
+            )
+
+    # Select affected legs.
+    if args_cmd.leg == "ALL":
+        selected_legs = list(
+            LEG_JOINTS.keys()
+        )
+    else:
+        selected_legs = [
+            args_cmd.leg
+        ]
 
     results = []
 
-    if args_cmd.fault is not None:
+    for fault_name in selected_faults:
 
-        #ftype,severity,joints = all_faults[args_cmd.fault]
-        fault_name = args_cmd.fault.strip().lower()
-
-        fault_lookup = {
-            "healthy": "Healthy",
-            "weak60": "Weak60",
-            "weak30": "Weak30",
-            "stuck": "Stuck",
-            "noisy": "Noisy",
-            "dead": "Dead",
-        }
-
-        if fault_name not in fault_lookup:
-            raise ValueError(
-                f"Unknown fault '{args_cmd.fault}'. "
-                f"Valid faults: {', '.join(fault_lookup.keys())}"
-            )
-
-        fault_key = fault_lookup[fault_name]
-
-        ftype, severity, joints = all_faults[fault_key]
-        results.append(
-
-            evaluate_fault(
-
-                env,
-
-                policy,
-
-                args_cmd.fault,
-
-                ftype,
-
-                severity,
-
-                joints,
-
-                episodes=NUM_EPISODES
-
-            )
-
+        fault_type, severity = (
+            FAULT_CONDITIONS[fault_name]
         )
 
-    else:
-
-        for fault_name,(ftype,severity,joints) in all_faults.items():
+        if fault_type == "healthy":
 
             results.append(
-
                 evaluate_fault(
-
                     env,
-
                     policy,
-
                     fault_name,
-
-                    ftype,
-
+                    fault_type,
                     severity,
+                    [-1, -1, -1],
+                    "Healthy",
+                    args_cmd.episodes
+                )
+            )
 
-                    joints
+        elif args_cmd.joint is not None:
 
+            # Evaluate exactly one actuator.
+            joint_index = args_cmd.joint
+
+            leg_name = next(
+                leg
+                for leg, indices in LEG_JOINTS.items()
+                if joint_index in indices
+            )
+
+            results.append(
+                evaluate_fault(
+                    env,
+                    policy,
+                    fault_name,
+                    fault_type,
+                    severity,
+                    [joint_index],
+                    f"{leg_name}_J{joint_index}",
+                    args_cmd.episodes
+                )
+            )
+
+        else:
+
+            # Existing complete-leg evaluation remains unchanged.
+            for leg_name in selected_legs:
+
+                joints = LEG_JOINTS[leg_name]
+
+                results.append(
+                    evaluate_fault(
+                        env,
+                        policy,
+                        fault_name,
+                        fault_type,
+                        severity,
+                        joints,
+                        leg_name,
+                        args_cmd.episodes
+                    )
                 )
 
-            )
-    # ---------------------------------------------------------
-    # Save results for this seed
-    # ---------------------------------------------------------
+    # ========================================================
+    # SAVE RESULTS
+    # ========================================================
 
     df = pd.DataFrame(results)
 
-    df = df.rename(columns={
-        "fault": "Fault",
-        "reward_mean": "Mean Reward",
-        "reward_std": "Reward Std",
-        "steps_mean": "Mean Steps",
-        "falls": "Falls",
-        "fall_rate": "Fall Rate (%)"
-    })
+    fault_label = (
+        args_cmd.fault.lower()
+        if args_cmd.fault is not None
+        else "all_faults"
+    )
 
-    # Convert fraction to percentage
-    df["Fall Rate (%)"] *= 100
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-    # Add severity column from config
-    severity_map = {
-        "Healthy": 1.0,
-        "Weak60": 0.6,
-        "Weak30": 0.3,
-        "Dead": 0.0,
-        "Stuck": 1.0,
-        "Noisy": 1.0
-    }
+    evaluation_target = (
+        f"joint{args_cmd.joint}"
+        if args_cmd.joint is not None
+        else args_cmd.leg
+    )
 
-    df["Severity"] = df["Fault"].map(severity_map)
+    output_file = OUTPUT_DIR / (
+        f"evaluation_{EXPERIMENT_NAME}_{RUN_NAME.rstrip('_')}_"
+        f"ckpt{CHECKPOINT}_{fault_label}_{evaluation_target}_"
+        f"seed{SEED}_{args_cmd.episodes}ep_{timestamp}.csv"
+    )
 
-    # Arrange columns
-    df = df[
-        [
-            "Fault",
-            "Severity",
-            "Mean Reward",
-            "Reward Std",
-            "Mean Steps",
-            "Falls",
-            "Fall Rate (%)"
-        ]
-    ]
+    df.to_csv(
+        output_file,
+        index=False
+    )
 
-    # Save this seed
-    seed_file = OUTPUT_DIR / f"evaluation_seed_{SEED}.csv"
-    df.to_csv(seed_file, index=False)
+    print("\n==============================================")
+    print("EVALUATION COMPLETED")
+    print("==============================================")
 
-    # Also update the latest results file
-    latest_file = OUTPUT_DIR / "evaluation_results.csv"
-    df.to_csv(latest_file, index=False)
+    print(df.to_string(index=False))
 
-    print(f"\nSaved: {seed_file}")
-    print(f"Saved: {latest_file}") 
+    print("\nSaved:", output_file)
 
-    return results
+    print("Evaluation process completed.")
+
+
 if __name__ == "__main__":
-
     main()

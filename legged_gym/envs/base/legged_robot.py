@@ -51,287 +51,510 @@ from legged_gym.utils.helpers import class_to_dict
 from .legged_robot_config import LeggedRobotCfg
 from fault_tolerant.fault_injection import ActuatorFaultInjector
 
-class LeggedRobot(BaseTask):
-    def __init__(self, cfg: LeggedRobotCfg, sim_params, physics_engine, sim_device, headless):
-        """ Parses the provided config file,
-            calls create_sim() (which creates, simulation, terrain and environments),
-            initilizes pytorch buffers used during training
 
-        Args:
-            cfg (Dict): Environment config file
-            sim_params (gymapi.SimParams): simulation parameters
-            physics_engine (gymapi.SimType): gymapi.SIM_PHYSX (must be PhysX)
-            device_type (string): 'cuda' or 'cpu'
-            device_id (int): 0, 1, ...
-            headless (bool): Run without rendering if True
-        """
+# ---------------------------------------------------------------
+# Structured actuator fault model parameters
+# ---------------------------------------------------------------
+
+# Gaussian torque-noise standard deviation as a fraction
+# of the affected actuator's torque limit.
+NOISY_TORQUE_SIGMA_RATIO = 0.05
+
+# Unitree A1 actuator indices grouped by leg.
+LEG_JOINTS = {
+    "FL": [0, 1, 2],
+    "FR": [3, 4, 5],
+    "RL": [6, 7, 8],
+    "RR": [9, 10, 11],
+}
+
+class LeggedRobot(BaseTask):
+    def __init__(
+        self,
+        cfg: LeggedRobotCfg,
+        sim_params,
+        physics_engine,
+        sim_device,
+        headless,
+    ):
+        """Initialize the legged robot environment."""
+
         self.cfg = cfg
         self.sim_params = sim_params
         self.height_samples = None
         self.debug_viz = False
         self.init_done = False
+
         self._parse_cfg(self.cfg)
-        super().__init__(self.cfg, sim_params, physics_engine, sim_device, headless)
+
+        super().__init__(
+            self.cfg,
+            sim_params,
+            physics_engine,
+            sim_device,
+            headless,
+        )
 
         if not self.headless:
-            self.set_camera(self.cfg.viewer.pos, self.cfg.viewer.lookat)
+            self.set_camera(
+                self.cfg.viewer.pos,
+                self.cfg.viewer.lookat,
+            )
+
         self._init_buffers()
         self._prepare_reward_function()
-        self.init_done = True
-        # -------------------------------------------------
-        # Fault Injector
-        # -------------------------------------------------
 
-        #self.fault_injector = ActuatorFaultInjector(
-         #   self.num_envs,
-          #  self.device
-        #)
+        self.init_done = True
+
+        # ---------------------------------------------------------
+        # Fault injector
+        # ---------------------------------------------------------
+
         if getattr(self, "fault_enabled", True):
             self.fault_injector = ActuatorFaultInjector(
                 self.num_envs,
-                self.device
+                self.device,
             )
         else:
             self.fault_injector = None
-        # Fault information for every environment
+
+        # Fault information for every environment.
         self.fault_type = ["healthy"] * self.num_envs
 
-        # Severity tensor (GPU)
         self.fault_severity = torch.ones(
             self.num_envs,
             dtype=torch.float,
-            device=self.device
+            device=self.device,
         )
 
-        # Failed joint indices
-        # shape = (num_envs, 3)
+        # Three affected joints per leg.
         self.fault_joints = torch.full(
             (self.num_envs, 3),
             -1,
             dtype=torch.long,
-            device=self.device
+            device=self.device,
         )
 
-        # --------------------------------------------------------
-        # Evaluation mode (used only for paper evaluation)
-        # --------------------------------------------------------
+        # ---------------------------------------------------------
+        # Evaluation mode
+        # ---------------------------------------------------------
 
         self.force_fault = False
-
         self.force_fault_type = "healthy"
-
         self.force_fault_severity = 1.0
-
-        self.force_fault_joints = [0,1,2]
-        all_faults = {
-
-            "Healthy": ("healthy", 1.0, [0, 1, 2]),
-
-            "Weak60": ("weak", 0.6, [0, 1, 2]),
-
-            "Weak30": ("weak", 0.3, [0, 1, 2]),
-
-            "Dead": ("dead", 0.0, [0, 1, 2]),
-
-        }
+        self.force_fault_joints = [0, 1, 2]
 
     def generate_actuator_faults(self, env_ids):
+        """
+        Assign a fault condition to each resetting environment.
+
+        Training:
+            - Sample fault type and severity.
+            - Select one complete leg.
+            - Apply the fault to its three actuators.
+        Stuck:
+            - Set the three affected desired-action commands to zero.
+
+        Evaluation:
+            - Use the explicitly requested fault and joint indices.
+
+        Baseline:
+            - Keep all actuators healthy.
+        """
 
         for env_id in env_ids.tolist():
 
-            # ==========================================
-            # Evaluation mode
-            # ==========================================
+            # -----------------------------------------------------
+            # Evaluation mode: use explicitly forced fault
+            # -----------------------------------------------------
+
             if self.force_fault:
-                #print(
-                 #   "FORCED:",
-                  #  self.force_fault_type,
-                   # self.force_fault_severity,
-                    #self.force_fault_joints
-                #)
-                self.fault_type[env_id] = self.force_fault_type
 
-                self.fault_joints[env_id] = torch.tensor(
-                    self.force_fault_joints,
-                    dtype=torch.long,
-                    device=self.device
-                )
+                fault_type = self.force_fault_type
+                severity = float(self.force_fault_severity)
+                joints = list(self.force_fault_joints)
 
-                self.fault_severity[env_id] = self.force_fault_severity
+            # -----------------------------------------------------
+            # Baseline mode: no fault injector
+            # -----------------------------------------------------
+
+            elif self.fault_injector is None:
+
+                fault_type = "healthy"
+                severity = 1.0
+                joints = [-1, -1, -1]
+
+            # -----------------------------------------------------
+            # Fault-tolerant training mode
+            # -----------------------------------------------------
 
             else:
 
-                # ----------------------------------------
-                # Baseline training (faults disabled)
-                # ----------------------------------------
-                if self.fault_injector is None:
+                sampled_fault = self.fault_injector.sample_fault()
 
-                    self.fault_type[env_id] = "healthy"
+                # The updated injector may return:
+                # ("weak", 0.6), ("dead", 0.0), etc.
+                # This also supports an older injector returning
+                # only a string.
+                if isinstance(sampled_fault, (tuple, list)):
+                    fault_type = sampled_fault[0]
+                    severity = float(sampled_fault[1])
+                else:
+                    fault_type = sampled_fault
 
-                    self.fault_joints[env_id] = torch.tensor(
-                        [-1, -1, -1],
-                        dtype=torch.long,
-                        device=self.device
+                    default_severity = {
+                        "healthy": 1.0,
+                        "weak": 0.6,
+                        "dead": 0.0,
+                        "stuck": 1.0,
+                        "noisy": NOISY_TORQUE_SIGMA_RATIO,
+                    }
+
+                    severity = default_severity.get(
+                        fault_type,
+                        1.0,
                     )
 
-                    self.fault_severity[env_id] = 1.0
-                # ==========================================
-                # Fault-tolerant Training mode
-                # ==========================================
+                if fault_type == "healthy":
+                    joints = [-1, -1, -1]
+
+                else:
+                    sampled_leg = self.fault_injector.sample_leg_failure()
+
+                    # Support either a list of joint indices or a
+                    # leg label such as "FL".
+                    if isinstance(sampled_leg, str):
+                        if sampled_leg not in LEG_JOINTS:
+                            raise ValueError(
+                                f"Unknown leg returned by fault injector: "
+                                f"{sampled_leg}"
+                            )
+
+                        joints = LEG_JOINTS[sampled_leg]
+
+                    else:
+                        joints = list(sampled_leg)
+
+            # -----------------------------------------------------
+            # Validate and store fault information
+            # -----------------------------------------------------
+
+            if fault_type not in (
+                "healthy",
+                "weak",
+                "dead",
+                "stuck",
+                "noisy",
+            ):
+                raise ValueError(
+                    f"Unsupported actuator fault type: {fault_type}"
+                )
+
+            if fault_type == "healthy":
+
+                # Healthy environments have no affected joints.
+                joints = [-1, -1, -1]
+
+            else:
+
+                # Convert all indices to ordinary Python integers.
+                joints = [int(joint) for joint in joints]
+
+                # Forced evaluation may target one actuator or one leg.
+                if self.force_fault:
+
+                    if len(joints) not in (1, 3):
+                        raise ValueError(
+                            "Forced evaluation requires one or three "
+                            f"affected joints, received: {joints}"
+                        )
+
+                    if len(set(joints)) != len(joints):
+                        raise ValueError(
+                            f"Duplicate joint indices: {joints}"
+                        )
+
+                    if any(
+                        joint < 0 or joint >= self.num_actions
+                        for joint in joints
+                    ):
+                        raise ValueError(
+                            f"Invalid forced fault joint indices: {joints}"
+                        )
+
+                    if len(joints) == 3:
+                        valid_leg_mappings = {
+                            tuple(indices)
+                            for indices in LEG_JOINTS.values()
+                        }
+
+                        if tuple(joints) not in valid_leg_mappings:
+                            raise ValueError(
+                                "Three-joint forced fault must match "
+                                f"one complete A1 leg: {joints}"
+                            )
+
+                    # Preserve the existing three-column tensor.
+                    joints = joints + [-1] * (3 - len(joints))
+
+                # Normal training must always affect one complete leg.
                 else:
 
-                    fault_type = self.fault_injector.sample_fault()
+                    if len(joints) != 3:
+                        raise ValueError(
+                            "Training faults must affect exactly "
+                            f"three joints, received: {joints}"
+                        )
 
-                    self.fault_type[env_id] = fault_type
+                    if len(set(joints)) != 3:
+                        raise ValueError(
+                            f"Duplicate joint indices: {joints}"
+                        )
 
-                    self.fault_joints[env_id] = torch.tensor(
-                        [0, 1, 2],
-                        dtype=torch.long,
-                        device=self.device
-                    )
+                    valid_leg_mappings = {
+                        tuple(indices)
+                        for indices in LEG_JOINTS.values()
+                    }
 
-                    self.fault_severity[env_id] = 1.0
+                    if tuple(joints) not in valid_leg_mappings:
+                        raise ValueError(
+                            "Training fault joints must correspond "
+                            f"to one complete A1 leg: {joints}"
+                        )
 
-    def step(self, actions):
-        """ Apply actions, simulate, call self.post_physics_step()
+                    if any(
+                        joint < 0 or joint >= self.num_actions
+                        for joint in joints
+                    ):
+                        raise ValueError(
+                            f"Invalid training fault joint indices: {joints}"
+                        )
 
-      Args:
-           actions (torch.Tensor): Tensor of shape (num_envs, num_actions_per_env)
+            # Store the validated fault condition.
+            self.fault_type[env_id] = fault_type
+
+            self.fault_joints[env_id] = torch.tensor(
+                joints,
+                dtype=torch.long,
+                device=self.device,
+            )
+
+            self.fault_severity[env_id] = severity
+
+
+
+    def _apply_stuck_command(self, actions, env_id):
         """
-        clip_actions = self.cfg.normalization.clip_actions
-        self.actions = torch.clip(
-            actions,
-            -clip_actions,
-            clip_actions
-        )
+        Apply a stuck-at-zero desired-action command.
 
-        # =========================================================
-        # STRUCTURED ACTUATOR FAILURE INJECTION
-        # =========================================================
+        The affected actuators continuously receive zero action
+        throughout the episode.
 
-        actions = actions.clone()
+        The PD controller remains active. Therefore, this model
+        represents a zero-command actuator fault, not a mechanical
+        joint lock or zero-torque actuator failure.
+        """
+
+        joints = self.fault_joints[env_id]
+
+        # Keep only valid affected joint indices.
+        joints = joints[joints >= 0]
+
+        if joints.numel() > 0:
+            actions[env_id, joints] = 0.0
+
+        return actions
+
+    def _apply_torque_faults(self):
+        """
+        Apply physical actuator faults to computed torques.
+
+        Weak:
+            Remaining actuator torque = severity * nominal torque.
+
+        Dead:
+            Actuator torque = 0.
+
+        Noisy:
+            Add zero-mean Gaussian torque disturbance.
+            Standard deviation = severity * torque limit.
+
+        Healthy and Stuck:
+            No additional torque modification is applied here.
+            Stuck is handled at the desired-action level by setting
+            the affected actuator commands to zero.
+        """
 
         for env_id in range(self.num_envs):
 
-            if (
-                self.fault_injector is not None
-                and self.fault_type[env_id] != "healthy"
-            ):
+            fault_type = self.fault_type[env_id]
 
-                original_actions = actions[env_id:env_id + 1].clone()
-                faulted_actions = self.fault_injector.apply(
-                    actions[env_id:env_id + 1],
-                    self.fault_type[env_id],
-                    self.fault_joints[env_id],
-                    self.fault_severity[env_id],
-                    env_id
+            if fault_type in ("healthy", "stuck"):
+                continue
+
+            joints = self.fault_joints[env_id]
+            joints = joints[joints >= 0]
+
+            if joints.numel() == 0:
+                continue
+
+            severity = self.fault_severity[env_id]
+
+            # -----------------------------------------------------
+            # Weak actuator
+            # -----------------------------------------------------
+
+            if fault_type == "weak":
+
+                self.torques[env_id, joints] *= severity
+
+            # -----------------------------------------------------
+            # Dead actuator
+            # -----------------------------------------------------
+
+            elif fault_type == "dead":
+
+                self.torques[env_id, joints] = 0.0
+
+            # -----------------------------------------------------
+            # Noisy actuator
+            # -----------------------------------------------------
+
+            elif fault_type == "noisy":
+
+                torque_limits = self.torque_limits[joints]
+
+                sigma = severity * torque_limits
+
+                noise = torch.randn_like(
+                    self.torques[env_id, joints]
+                ) * sigma
+
+                self.torques[env_id, joints] += noise
+
+            # -----------------------------------------------------
+            # Enforce physical actuator torque limits
+            # -----------------------------------------------------
+
+            self.torques[env_id] = torch.maximum(
+                torch.minimum(
+                    self.torques[env_id],
+                    self.torque_limits,
+                ),
+                -self.torque_limits,
+            )
+
+    def step(self, actions):
+        """
+        Apply policy actions, simulate physics, and return observations.
+
+        The policy action is first clipped using the environment's
+        configured action limit.
+
+        Stuck actuator faults modify the desired action.
+
+        Weak, Dead, and Noisy faults modify the physical torque after
+        the PD controller computes nominal actuator torques.
+        """
+
+        clip_actions = self.cfg.normalization.clip_actions
+
+        # Preserve a copy of the incoming policy actions.
+        actions = actions.clone()
+
+        actions = torch.clamp(
+            actions,
+            -clip_actions,
+            clip_actions,
+        )
+
+        # ---------------------------------------------------------
+        # Apply stuck actuator command
+        # ---------------------------------------------------------
+        # Stuck actuators receive zero desired-action commands.
+        for env_id in range(self.num_envs):
+
+            if self.fault_type[env_id] == "stuck":
+
+                actions = self._apply_stuck_command(
+                    actions,
+                    env_id,
                 )
 
-                # Replace original actions with faulted actions
-                actions[env_id:env_id + 1] = faulted_actions
+        # Store the actions that are actually sent to the controller.
+        self.actions = torch.clamp(
+            actions,
+            -clip_actions,
+            clip_actions,
+        )
 
-                # Debug output only for environment 0
-                if env_id == 0 and self.common_step_counter < 5:
-
-                    print("\n========== FAULT DEBUG ==========")
-
-                    print(
-                        "Fault type:",
-                        self.fault_type[env_id]
-                    )
-
-                    print(
-                        "Fault joints:",
-                        self.fault_joints[env_id].tolist()
-                    )
-
-                    print(
-                        "Severity:",
-                        self.fault_severity[env_id].item()
-                    )
-
-                    print(
-                        "Original:",
-                        original_actions[0].detach().cpu().numpy()
-                    )
-
-                    print(
-                        "Faulted:",
-                        faulted_actions[0].detach().cpu().numpy()
-                    )
-
-                    print(
-                        "Difference:",
-                        (
-                            faulted_actions[0] - original_actions[0]
-                        ).detach().cpu().numpy()
-                    )
-
-                    print("================================\n")
-
-        # Print fault configuration for first few steps only
+        # Debug information for initial steps only.
         if self.common_step_counter < 3:
 
             print(
                 "Current Fault:",
                 self.fault_type[0],
                 self.fault_joints[0].tolist(),
-                self.fault_severity[0].item()
-                if torch.is_tensor(self.fault_severity[0])
-                else self.fault_severity[0]
+                self.fault_severity[0].item(),
             )
 
-        self.actions = torch.clip(
-            actions,
-            -clip_actions,
-            clip_actions
-        )
-        # step physics and render each frame
+        # ---------------------------------------------------------
+        # Physics simulation
+        # ---------------------------------------------------------
+
         self.render()
-        for i in range(self.cfg.control.decimation):
-           # print(f"Decimation {i}: compute torques")
-            self.torques = self._compute_torques(self.actions).view(self.torques.shape)
 
-            # =========================================================
-            # APPLY PHYSICAL ACTUATOR FAULT TO TORQUES
-            # =========================================================
+        for _ in range(self.cfg.control.decimation):
 
-            for env_id in range(self.num_envs):
+            # Compute nominal PD/controller torques.
+            self.torques = self._compute_torques(
+                self.actions
+            ).view(self.torques.shape)
 
-                if self.fault_type[env_id] == "dead":
+            # Apply actuator faults to physical torques.
+            self._apply_torque_faults()
 
-                    joints = self.fault_joints[env_id]
-
-                    self.torques[
-                        env_id,
-                        joints
-                    ] = 0.0
-
-            # =========================================================
-            # SEND TORQUES TO SIMULATOR
-            # =========================================================
-
+            # Send final torques to Isaac Gym.
             self.gym.set_dof_actuation_force_tensor(
                 self.sim,
-                gymtorch.unwrap_tensor(self.torques)
+                gymtorch.unwrap_tensor(self.torques),
             )
-            #print(f"Decimation {i}: set torques")
-            #self.gym.set_dof_actuation_force_tensor(self.sim, gymtorch.unwrap_tensor(self.torques))
-            #print(f"Decimation {i}: before simulate")
+
             self.gym.simulate(self.sim)
-            #print(f"Decimation {i}: after simulate")
-            if self.device == 'cpu':
+
+            if self.device == "cpu":
                 self.gym.fetch_results(self.sim, True)
-            #print(f"Decimation {i}: refresh dof")
+
             self.gym.refresh_dof_state_tensor(self.sim)
+
         self.post_physics_step()
 
-        # return clipped obs, clipped states (None), rewards, dones and infos
+        # ---------------------------------------------------------
+        # Return observations, rewards, dones, and infos
+        # ---------------------------------------------------------
+
         clip_obs = self.cfg.normalization.clip_observations
-        self.obs_buf = torch.clip(self.obs_buf, -clip_obs, clip_obs)
+
+        self.obs_buf = torch.clamp(
+            self.obs_buf,
+            -clip_obs,
+            clip_obs,
+        )
+
         if self.privileged_obs_buf is not None:
-            self.privileged_obs_buf = torch.clip(self.privileged_obs_buf, -clip_obs, clip_obs)
-        return self.obs_buf, self.privileged_obs_buf, self.rew_buf, self.reset_buf, self.extras
+            self.privileged_obs_buf = torch.clamp(
+                self.privileged_obs_buf,
+                -clip_obs,
+                clip_obs,
+            )
+
+        return (
+            self.obs_buf,
+            self.privileged_obs_buf,
+            self.rew_buf,
+            self.reset_buf,
+            self.extras,
+        )
 
     def post_physics_step(self):
         """ check terminations, compute observations and rewards
@@ -642,42 +865,43 @@ class LeggedRobot(BaseTask):
         self.commands[env_ids, :2] *= (torch.norm(self.commands[env_ids, :2], dim=1) > 0.2).unsqueeze(1)
 
     def _compute_torques(self, actions):
+        """Compute nominal controller torques."""
 
-        actions_scaled = actions * self.cfg.control.action_scale
+        actions_scaled = (
+            actions * self.cfg.control.action_scale
+        )
 
         if torch.isnan(actions_scaled).any():
-            print("NaN in actions_scaled")
-            exit()
+            raise RuntimeError("NaN detected in scaled actions.")
 
         if torch.isinf(actions_scaled).any():
-            print("Inf in actions_scaled")
-            exit()
-
-        #print(
-          #  "Action range:",
-        #    actions_scaled.min().item(),
-          #  actions_scaled.max().item()
-       # )
+            raise RuntimeError("Inf detected in scaled actions.")
 
         control_type = self.cfg.control.control_type
 
         if control_type == "P":
 
-            torques = self.p_gains * (
-                actions_scaled
-                + self.default_dof_pos
-                - self.dof_pos
-            ) - self.d_gains * self.dof_vel
+            torques = (
+                self.p_gains
+                * (
+                    actions_scaled
+                    + self.default_dof_pos
+                    - self.dof_pos
+                )
+                - self.d_gains * self.dof_vel
+            )
 
         elif control_type == "V":
 
-            torques = self.p_gains * (
-                actions_scaled
-                - self.dof_vel
-            ) - self.d_gains * (
-                self.dof_vel
-                - self.last_dof_vel
-            ) / self.sim_params.dt
+            torques = (
+                self.p_gains
+                * (actions_scaled - self.dof_vel)
+                - self.d_gains
+                * (
+                    self.dof_vel - self.last_dof_vel
+                )
+                / self.sim_params.dt
+            )
 
         elif control_type == "T":
 
@@ -689,42 +913,22 @@ class LeggedRobot(BaseTask):
                 f"Unknown controller type: {control_type}"
             )
 
-        # ---------------------------------------------
-        # Fault injection
-        # ---------------------------------------------
-
-        #fault_joint = 2
-
-        #torques[:, fault_joint] *=self.fault_severity
-        #print("Fault severity:", self.fault_severity)
-        #print("Torque:", torques[0, fault_joint])
-
-        torques = torch.clip(
-            torques,
+        # Nominal physical actuator torque limits.
+        torques = torch.maximum(
+            torch.minimum(
+                torques,
+                self.torque_limits,
+            ),
             -self.torque_limits,
-            self.torque_limits
         )
 
         if torch.isnan(torques).any():
-            print("NaN torques")
-            exit()
+            raise RuntimeError("NaN detected in computed torques.")
 
         if torch.isinf(torques).any():
-            print("Inf torques")
-            exit()
-
-        #print(
-          #  "Torque range:",
-         #   torques.min().item(),
-        #    torques.max().item()
-        #)
+            raise RuntimeError("Inf detected in computed torques.")
 
         return torques
-        return torch.clip(
-            torques,
-            -self.torque_limits,
-            self.torque_limits
-        )
 
     def _reset_dofs(self, env_ids):
         """ Resets DOF position and velocities of selected environmments
