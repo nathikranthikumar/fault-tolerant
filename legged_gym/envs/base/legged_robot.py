@@ -143,6 +143,7 @@ class LeggedRobot(BaseTask):
         self.force_fault_type = "healthy"
         self.force_fault_severity = 1.0
         self.force_fault_joints = [0, 1, 2]
+        self.fault_sampling_mode = "leg_grouped"
 
     def generate_actuator_faults(self, env_ids):
         """
@@ -219,7 +220,15 @@ class LeggedRobot(BaseTask):
                     joints = [-1, -1, -1]
 
                 else:
-                    sampled_leg = self.fault_injector.sample_leg_failure()
+                    if self.fault_sampling_mode == "leg_grouped":
+                        sampled_leg = self.fault_injector.sample_leg_failure()
+                    elif self.fault_sampling_mode == "independent_joint":
+                        sampled_leg = self.fault_injector.sample_independent_joints()
+                    else:
+                        raise ValueError(
+                            f"Unknown fault sampling mode: "
+                            f"{self.fault_sampling_mode}"
+                        )
 
                     # Support either a list of joint indices or a
                     # leg label such as "FL".
@@ -282,17 +291,17 @@ class LeggedRobot(BaseTask):
                             f"Invalid forced fault joint indices: {joints}"
                         )
 
-                    if len(joints) == 3:
-                        valid_leg_mappings = {
-                            tuple(indices)
-                            for indices in LEG_JOINTS.values()
-                        }
+                   # if len(joints) == 3:
+                    #    valid_leg_mappings = {
+                   #         tuple(indices)
+                   #         for indices in LEG_JOINTS.values()
+                  #      }
 
-                        if tuple(joints) not in valid_leg_mappings:
-                            raise ValueError(
-                                "Three-joint forced fault must match "
-                                f"one complete A1 leg: {joints}"
-                            )
+                 #       if tuple(joints) not in valid_leg_mappings:
+                #            raise ValueError(
+                #                "Three-joint forced fault must match "
+                #                f"one complete A1 leg: {joints}"
+               #             )
 
                     # Preserve the existing three-column tensor.
                     joints = joints + [-1] * (3 - len(joints))
@@ -316,7 +325,10 @@ class LeggedRobot(BaseTask):
                         for indices in LEG_JOINTS.values()
                     }
 
-                    if tuple(joints) not in valid_leg_mappings:
+                    if (
+                        self.fault_sampling_mode == "leg_grouped"
+                        and tuple(joints) not in valid_leg_mappings
+                    ):
                         raise ValueError(
                             "Training fault joints must correspond "
                             f"to one complete A1 leg: {joints}"

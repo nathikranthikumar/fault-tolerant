@@ -90,6 +90,10 @@ class ActuatorFaultInjector:
         leg_name = random.choice(list(self.LEG_JOINTS.keys()))
         return self.LEG_JOINTS[leg_name].copy()
 
+    def sample_independent_joints(self):
+        """Uniformly sample three distinct actuators from all 12 joints."""
+        return random.sample(range(self.num_actions), 3)
+
     def apply_stuck_command(
         self,
         actions,
